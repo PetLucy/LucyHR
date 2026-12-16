@@ -131,6 +131,9 @@ lucyhr --version
 
 `--tray` is an alias for `--minimized`. Secondary invocations forward commands to the running instance rather than opening a duplicate. With a native install, `lucyhr.desktop` uses `Icon=lucyhr`; install the icon under the matching hicolor directory and ensure `lucyhr` is on PATH. Source runs use the adjacent PNG assets. On Linux the configuration and log locations are `~/.config/lucyhr/config.json` and `~/.local/share/LucyHR/logs/lucyhr.log`. New configuration and IPC names intentionally keep the old app separate; settings are not automatically copied.
 
+## Credits
+LucyHR was inspired by ImLunaUwU's [LunaHR](https://github.com/ImLunaUwU/LunaHR).
+
 ## License
 
 LucyHR is licensed under the GNU General Public License
