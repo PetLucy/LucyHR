@@ -1,8 +1,14 @@
-# LucyHR — Heart rate to VRChat and Discord
+<div align="center">
+  <h1>LucyHR</h1>
+  
+  <img src="icons/lucyhr.png" width="200" alt="LucyHR Logo">
 
-<img src="icons/lucyhr.png" width="128" alt="LucyHR icon">
+  <p>Open-source heart rate streaming for VRChat and Discord. ♡</p>
+</div>
 
-LucyHR streams live BPM from a Polar H10, Pulsoid, or an OSC-compatible source to VRChat on Linux and Windows. The native Qt application supports live graphs, automatic reconnect, dark/light themes, system tray controls and optional Discord Rich Presence.
+LucyHR streams live BPM from a Polar H10, Pulsoid, or an OSC-compatible source to VRChat on Linux and Windows with optional Discord Rich Presence.
+
+<img src="example.png">
 
 ## Intallation
 
@@ -20,7 +26,7 @@ LucyHR streams live BPM from a Polar H10, Pulsoid, or an OSC-compatible source t
 
 Download and run the latest exe from the releases section.
 
-## Run from source
+### Run from source
 
 Python 3.11+ is recommended. Install the dependencies in a virtual environment:
 
