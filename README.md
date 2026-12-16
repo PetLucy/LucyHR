@@ -1,6 +1,4 @@
-# LucyHR v1.0 — Heart rate to VRChat and Discord
-# SPDX-License-Identifier: GPL-3.0-or-later
-# Copyright (C) 2026 PetLucy
+# LucyHR — Heart rate to VRChat and Discord
 
 <img src="icons/lucyhr.png" width="128" alt="LucyHR icon">
 
