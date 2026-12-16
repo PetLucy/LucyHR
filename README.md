@@ -42,6 +42,10 @@ On Windows, substitute `.venv\Scripts\python.exe` for `.venv/bin/python`. On Arc
 
 LucyHR includes a customizable heart rate display for VRChat avatars, compatible with both PC and Quest. The asset uses a single integer parameter (`hr/heart_rate`) and is compatible with any OSC application that provides BPM through that parameter.
 
+<p align="center">
+  <img src="lucyhr-avatar.gif" alt="LucyHR Avatar Demonstration">
+</p>
+
 ### Features
 
 - Live heart rate display supporting 0–255 BPM.
