@@ -12,7 +12,7 @@ LucyHR streams live BPM from a Polar H10, Pulsoid, or an OSC-compatible source t
 
 ## Installation
 
-### Arch
+### Arch Based Distros
 
 `yay -S lucyhr`
 
