@@ -1,0 +1,78 @@
+name: Build Windows
+
+on:
+  push:
+    tags:
+      - "v*"
+  release:
+    types:
+      - published
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'release' && github.event.release.tag_name || github.ref }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install Python build dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -m pip install pyinstaller pillow
+
+      - name: Build Windows executable
+        shell: pwsh
+        run: |
+          python -m PyInstaller `
+            --clean `
+            --noconfirm `
+            --noconsole `
+            --onefile `
+            --name LucyHR `
+            --icon icons/lucyhr.ico `
+            --add-data "icons/lucyhr.png:." `
+            --add-data "icons/lucyhr-tray-active.png:." `
+            --add-data "icons/lucyhr-tray-inactive.png:." `
+            lucyhr.py
+
+      - name: Create checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash dist\LucyHR.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  LucyHR.exe" | Out-File -Encoding ascii dist\LucyHR.exe.sha256
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: LucyHR-Windows
+          path: |
+            dist/LucyHR.exe
+            dist/LucyHR.exe.sha256
+          if-no-files-found: error
+
+      - name: Attach Windows build to GitHub Release
+        if: github.event_name == 'release'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          gh release upload "$env:TAG" `
+            dist/LucyHR.exe `
+            dist/LucyHR.exe.sha256 `
+            --clobber

@@ -1,0 +1,7 @@
+PySide6>=6.8
+pyqtgraph>=0.14
+bleak>=2.0
+python-osc>=1.10
+colorama>=0.4
+websockets>=15.0
+pypresence>=4.6

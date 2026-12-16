@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=LucyHR
+Comment=Stream your heart rate to VRChat and Discord
+Exec=lucyhr
+Icon=lucyhr
+Terminal=false
+Categories=Utility;
+StartupNotify=true

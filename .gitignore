@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+
+# Build artifacts
+build/
+dist/
+AppDir/
+*.spec
+*.AppImage
+*.exe
+*.sha256
+*.zip
+
+# Local configuration and logs
+config.json
+.env
+.env.*
+*.log
+
+# Test results
+TEST-RESULTS.txt
+
+# Editor and OS files
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
