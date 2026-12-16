@@ -10,7 +10,7 @@ LucyHR streams live BPM from a Polar H10, Pulsoid, or an OSC-compatible source t
 
 <img src="example.png">
 
-## Intallation
+## Installation
 
 ### Arch
 
@@ -37,6 +37,59 @@ python -m venv .venv
 ```
 
 On Windows, substitute `.venv\Scripts\python.exe` for `.venv/bin/python`. On Arch Linux, a native package can also provide the dependencies. The app must have access to Bluetooth for the Polar mode. For Pulsoid, provide an access token with `data:heart_rate:read`. 
+
+## VRChat Avatar Asset
+
+LucyHR includes a customizable heart rate display for VRChat avatars, compatible with both PC and Quest. The asset uses a single integer parameter (`hr/heart_rate`) and is compatible with any OSC application that provides BPM through that parameter.
+
+### Features
+
+- Live heart rate display supporting 0–255 BPM.
+- Automatically centered digits without leading zeros.
+- Animated heart that pulses at your current heart rate.
+- Spatial heartbeat audio with an independent toggle (PC only).
+- Customizable placement, scale, colors, and materials.
+- Modular Avatar integration with no manual animator setup required.
+- 3,364 triangles.
+
+### Requirements
+
+| Dependency | PC | Quest |
+|---|---|---|
+| VRChat Avatars SDK | Required | Required |
+| Modular Avatar | Required | Required |
+| Poiyomi Toon | Required | Not required |
+
+### Installation
+
+1) Download `LucyHR-v1.0.unitypackage` from the releases section.
+2) Import the package into your Unity avatar project.
+3) Drag `LucyHR_PC` or `LucyHR_Quest` onto your avatar in the hierarchy.
+4) Position, rotate, and scale the prefab to your liking.
+5) Set the MA Bone Proxy on `Attachment` to the bone you want the display to follow. This defaults to the Head bone.
+6) Upload your avatar and enable OSC in VRChat.
+
+The expression menu and animator parameters are installed automatically by Modular Avatar.
+
+### Customization
+
+Move, rotate, and scale the parent LucyHR object rather than the display mesh itself to preserve automatic digit centering.
+
+The included heart can be disabled if you prefer to use your own geometry. The display can be attached to accessories and PhysBone-controlled bones without interfering with their movement.
+
+PC users can adjust the heartbeat volume and audible range through the audio source components. To position the heartbeat independently of the display, add an MA Bone Proxy to `Heartbeat_Audio` and assign it to the desired bone.
+
+Heartbeat audio is disabled by default and can be enabled through the LucyHR expression menu. Its rhythm follows your live BPM.
+
+### Parameter Usage
+
+| Parameter | Type | Synced bits |
+|---|---|---|
+| `hr/heart_rate` | Int | 8 |
+| `hr/enable` (display toggle) | Bool | 1 |
+| `hr/audio_enable` (PC only) | Bool | 1 |
+
+Total expression parameter cost: **9 bits on Quest, 10 bits on PC.**
 
 ## Settings
 
