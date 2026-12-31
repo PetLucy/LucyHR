@@ -73,7 +73,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QHBoxLayout, QWidget, QMessageBox,
     QDialog, QFormLayout, QLineEdit, QComboBox, QDialogButtonBox,
     QSystemTrayIcon, QMenu, QCheckBox, QSpinBox, QGridLayout, QGroupBox,
-    QTableWidget, QTableWidgetItem, QHeaderView, QScrollArea
+    QTableWidget, QTableWidgetItem, QHeaderView, QScrollArea, QInputDialog
 )
 from PySide6.QtCore import QCoreApplication, QThread, Signal, Slot, Qt, QTimer, QUrl
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
@@ -103,7 +103,10 @@ except ImportError:
 # Constants
 # -----------------------
 APP_VERSION = "1.0"
+HR_SERVICE_UUID = "0000180d-0000-1000-8000-00805f9b34fb"
 HR_CHAR_UUID = "00002a37-0000-1000-8000-00805f9b34fb"
+BLE_SCAN_TIMEOUT_SECONDS = 10
+BLE_SCAN_SETTLE_SECONDS = 3            # after the first monitor appears, wait for others nearby
 PULSOID_WS_URL = "wss://dev.pulsoid.net/api/v1/data/real_time?access_token={token}"
 
 # Reconnect / DBus churn controls
@@ -116,7 +119,8 @@ OSC_INPUT_DEFAULT_PORT = 9011
 OSC_INPUT_HR_PATH = "/avatar/parameters/HR"
 OSC_INPUT_CONNECTED_PATH = "/avatar/parameters/isHRConnected"
 OSC_INPUT_EXTRA_PATHS = ("/avatar/parameters/HeartBeatToggle", "/avatar/parameters/isHRBeat")
-SOURCE_NAMES = {"polar": "Polar H10", "pulsoid": "Pulsoid", "osc_input": "OSC Input / Relay"}
+# "polar" is the original key for the BLE source; kept so existing configs still load.
+SOURCE_NAMES = {"polar": "BLE Device", "pulsoid": "Pulsoid", "osc_input": "OSC Input / Relay"}
 DEFAULT_DISCORD_APPLICATION_ID = "1582539659949383883"   # Public LucyHR Discord Application ID
 
 
@@ -144,7 +148,9 @@ def default_output_profile():
             for key, (_, name) in OUTPUT_FIELDS.items()}
 
 DEFAULT_CONFIG = {
-    "source": "polar",        # "polar", "pulsoid", or "osc_input"
+    "source": "polar",        # "polar" (any BLE monitor), "pulsoid", or "osc_input"
+    "ble_device_address": "",  # last used BLE monitor; blank = auto-detect
+    "ble_device_name": "",
     "pulsoid_token": "",
     "osc_host": "127.0.0.1",
     "osc_ports": [9000],      # list of ints
@@ -423,6 +429,9 @@ def load_config() -> dict:
             cfg["source"] = "polar"
         if not isinstance(cfg.get("pulsoid_token", ""), str):
             cfg["pulsoid_token"] = ""
+        for key in ("ble_device_address", "ble_device_name"):
+            if not isinstance(cfg.get(key), str):
+                cfg[key] = ""
         cfg["discord_rpc_enabled"] = bool(cfg.get("discord_rpc_enabled", True))
         if not isinstance(cfg.get("discord_application_id", ""), str) or not cfg.get("discord_application_id", "").strip():
             # Migrate older configs that stored an empty development/test App ID.
@@ -506,16 +515,21 @@ class LiveViewBox(pg.ViewBox):
 
 
 # -----------------------
-# Worker thread: Polar BLE
+# Worker thread: BLE heart rate monitor
 # -----------------------
-class PolarWorker(QThread):
+class BleWorker(QThread):
+    """Stream from any monitor implementing the standard Bluetooth Heart Rate Service."""
     heart_rate_signal = Signal(int)
     status_signal = Signal(str)
-    device_address_signal = Signal(str)
+    device_connected_signal = Signal(str, str)  # address, name
+    choose_device_signal = Signal(object)  # list of (address, name, rssi); worker then ends
     discovery_rssi_signal = Signal(object)  # int or None; RSSI captured during discovery only
 
-    def __init__(self):
+    def __init__(self, device_address="", device_name="", reconnecting=False):
         super().__init__()
+        self.device_address = device_address
+        self.device_name = device_name
+        self.reconnecting = reconnecting
         self.loop = None
         self.task = None
         self.running = True
@@ -532,10 +546,10 @@ class PolarWorker(QThread):
             self.loop.run_until_complete(self.task)
         except asyncio.CancelledError:
             # Expected when the GUI stops/restarts the worker.
-            logger.info("Polar worker task cancelled.")
+            logger.info("BLE worker task cancelled.")
         except Exception as exc:
             if self.running:
-                logger.exception("Polar worker error.")
+                logger.exception("BLE worker error.")
                 self.status_signal.emit(f"Connection error: {exc}")
         finally:
             try:
@@ -554,20 +568,31 @@ class PolarWorker(QThread):
             self.loop = None
 
     async def run_ble(self):
-        self.status_signal.emit("Searching for Polar H10...")
-        logger.info("Searching for Polar H10...")
+        wanted = self.device_name or "heart rate monitor"
+        self.status_signal.emit(f"Searching for {wanted}...")
+        logger.info(f"Searching for {wanted}...")
 
-        device, discovery_rssi = await self.find_polar()
-        if not device:
-            self.status_signal.emit("Polar H10 not found.")
-            logger.error("Polar H10 not found.")
+        found = await self.scan()
+        match = found.get(self.device_address.casefold())
+        if match is None and not self.device_address and len(found) == 1:
+            match = next(iter(found.values()))
+        if match is None:
+            # Never silently swap a saved monitor for another one, and don't interrupt
+            # automatic reconnects just because someone else's monitor is in range.
+            if found and not (self.device_address and self.reconnecting):
+                self.choose_device_signal.emit(
+                    [(device.address, name, rssi) for device, name, rssi in found.values()])
+                return
+            text = f"{self.device_name or 'Heart rate monitor'} not found."
+            self.status_signal.emit(text)
+            logger.error(text)
             return
 
-        self.device_address_signal.emit(device.address)
+        device, name, discovery_rssi = match
         self.discovery_rssi_signal.emit(discovery_rssi)
 
-        self.status_signal.emit(f"Connecting to {device.name}...")
-        logger.info(f"Connecting to {device.name} ({device.address})")
+        self.status_signal.emit(f"Connecting to {name}...")
+        logger.info(f"Connecting to {name} ({device.address})")
 
         disconnected = asyncio.Event()
         running_loop = asyncio.get_running_loop()
@@ -582,7 +607,6 @@ class PolarWorker(QThread):
         client = BleakClient(device, timeout=20.0, disconnected_callback=handle_disconnect)
         try:
             await client.connect()
-            self.status_signal.emit("Connected. Streaming heart rate...")
             logger.info("Connected. Starting HR notifications.")
 
             def handle_hr(_, data: bytearray):
@@ -600,19 +624,21 @@ class PolarWorker(QThread):
                 self.heart_rate_signal.emit(hr_value)
 
             await client.start_notify(HR_CHAR_UUID, handle_hr)
+            self.device_connected_signal.emit(device.address, name)
+            self.status_signal.emit("Connected. Streaming heart rate...")
 
             # Cancellation from stop() interrupts this immediately. A real BLE disconnect wakes it too.
             await disconnected.wait()
             if self.running:
-                logger.warning("Polar H10 disconnected unexpectedly.")
-                self.status_signal.emit("Connection error: Polar H10 disconnected")
+                logger.warning(f"{name} disconnected unexpectedly.")
+                self.status_signal.emit(f"Connection error: {name} disconnected")
 
         except asyncio.CancelledError:
-            logger.info("Polar worker cancelled (reconnect/shutdown).")
+            logger.info("BLE worker cancelled (reconnect/shutdown).")
             raise
         except TimeoutError:
-            logger.exception("Timed out connecting to Polar H10.")
-            self.status_signal.emit("Connection error: timed out connecting to Polar H10")
+            logger.exception(f"Timed out connecting to {name}.")
+            self.status_signal.emit(f"Connection error: timed out connecting to {name}")
         except Exception as e:
             tb = traceback.format_exc()
             logger.error(f"Connection error: {e}\n{tb}")
@@ -622,21 +648,41 @@ class PolarWorker(QThread):
                 try:
                     await client.disconnect()
                 except Exception:
-                    logger.exception("Error while disconnecting Polar H10 during worker cleanup.")
+                    logger.exception("Error while disconnecting BLE monitor during worker cleanup.")
 
-    async def find_polar(self):
-        matched_rssi = None
+    async def scan(self):
+        """Return {casefolded address: (device, name, rssi)} for heart rate monitors in range.
 
-        def polar_filter(device, advertisement_data):
-            nonlocal matched_rssi
+        Stops as soon as the saved monitor is seen. With no saved monitor, stops shortly
+        after the first one appears so that others nearby can be offered too.
+        """
+        target = self.device_address.casefold()
+        found = {}
+        ready = asyncio.Event()
+
+        def on_advertisement(device, advertisement_data):
+            key = device.address.casefold()
             name = advertisement_data.local_name or device.name or ""
-            if name.startswith("Polar H10"):
-                matched_rssi = advertisement_data.rssi
-                return True
-            return False
+            services = {uuid.lower() for uuid in advertisement_data.service_uuids}
+            # The name check covers H10 advertisements that omit the service UUID.
+            if not (key == target or key in found or HR_SERVICE_UUID in services
+                    or name.startswith("Polar H10")):
+                return
+            if not name:
+                # Names can arrive in a later packet than the service UUID.
+                name = found[key][1] if key in found else "Heart rate monitor"
+            found[key] = (device, name, advertisement_data.rssi)
+            if not target or key == target:
+                ready.set()
 
-        device = await BleakScanner.find_device_by_filter(polar_filter, timeout=10.0)
-        return device, matched_rssi
+        async with BleakScanner(detection_callback=on_advertisement):
+            try:
+                await asyncio.wait_for(ready.wait(), BLE_SCAN_TIMEOUT_SECONDS)
+            except asyncio.TimeoutError:
+                return found
+            if not target:
+                await asyncio.sleep(BLE_SCAN_SETTLE_SECONDS)
+        return found
 
     def stop(self):
         self.running = False
@@ -1013,6 +1059,7 @@ class SettingsDialog(QDialog):
         self.setWindowTitle("LucyHR Settings")
         self.resize(740, 680)
         self.cfg = copy.deepcopy(cfg)
+        self.ble_device_forgotten = False
         self._profiles = copy.deepcopy(cfg.get("osc_output_profiles", DEFAULT_CONFIG["osc_output_profiles"]))
         self._mapping_rows = copy.deepcopy(cfg.get("osc_relay_mappings", {}))
         self._profile_source = self.cfg.get("source", "polar")
@@ -1020,10 +1067,15 @@ class SettingsDialog(QDialog):
         form = QFormLayout()
 
         self.source_combo = QComboBox()
-        self.source_combo.addItem("Polar H10 (BLE)", "polar")
+        self.source_combo.addItem("Bluetooth heart rate monitor (BLE)", "polar")
         self.source_combo.addItem("Pulsoid (WebSocket)", "pulsoid")
         self.source_combo.addItem("OSC Input / Relay (HeartOSC, etc.)", "osc_input")
         self.source_combo.setCurrentIndex(max(0, self.source_combo.findData(self.cfg.get("source"))))
+
+        self.forget_device = QPushButton()
+        self.forget_device.setToolTip("Forget this monitor and search for any nearby monitor on the next connection.")
+        self.forget_device.clicked.connect(self._forget_ble_device)
+        self._refresh_ble_device()
 
         self.pulsoid_token = QLineEdit()
         self.pulsoid_token.setPlaceholderText("Pulsoid access token (data:heart_rate:read)")
@@ -1113,6 +1165,7 @@ class SettingsDialog(QDialog):
         self.discord_application_id.setPlaceholderText("Discord Application ID")
 
         form.addRow("Data source", self.source_combo)
+        form.addRow("Saved monitor", self.forget_device)
         form.addRow("Pulsoid token", self.pulsoid_token)
         form.addRow("OSC output host", self.osc_host)
         form.addRow("OSC output port(s)", self.osc_ports)
@@ -1148,6 +1201,17 @@ class SettingsDialog(QDialog):
         self.source_combo.currentIndexChanged.connect(self._update_enabled)
         self.discord_rpc_enabled.toggled.connect(self._update_enabled)
         self._update_enabled()
+
+    def _refresh_ble_device(self):
+        address = self.cfg.get("ble_device_address", "")
+        name = self.cfg.get("ble_device_name", "") or address
+        self.forget_device.setText(f"Forget {name}" if address else "None (auto-detect)")
+        self.forget_device.setEnabled(bool(address))
+
+    def _forget_ble_device(self):
+        self.ble_device_forgotten = True
+        self.cfg["ble_device_address"] = self.cfg["ble_device_name"] = ""
+        self._refresh_ble_device()
 
     def _store_output_profile(self):
         self._profiles[self._profile_source] = {
@@ -1201,6 +1265,7 @@ class SettingsDialog(QDialog):
             self._profile_source = src
             self._load_output_profile()
         self.pulsoid_token.setEnabled(src == "pulsoid")
+        self._form.setRowVisible(self.forget_device, src == "polar")
         for widget in (self.osc_input_host, self.osc_input_port, self.osc_input_sender,
                        self.osc_input_hr_path, self.osc_input_connected_path,
                        self.osc_input_extra_paths, self.osc_input_relay, self.osc_input_hint, self.relay_group):
@@ -1293,10 +1358,10 @@ class MainWindow(QMainWindow):
 
         self._start_discord_presence()
 
-        # Polar discovery metadata. We deliberately do not run extra scans while connected;
+        # BLE discovery metadata. We deliberately do not run extra scans while connected;
         # concurrent discovery was a likely source of BlueZ/D-Bus churn.
-        self.device_address = None
         self.discovery_rssi = None
+        self._choosing_device = False
 
         # Tray state
         self.tray_icon = None
@@ -1616,7 +1681,9 @@ class MainWindow(QMainWindow):
         if source != self.cfg["source"]:
             return True
         keys = ()
-        if source == "pulsoid":
+        if source == "polar":
+            keys = ("ble_device_address",)
+        elif source == "pulsoid":
             keys = ("pulsoid_token",)
         elif source == "osc_input":
             keys = ("osc_input_host", "osc_input_port", "osc_input_sender",
@@ -1631,6 +1698,10 @@ class MainWindow(QMainWindow):
         if dlg.exec() != QDialog.Accepted:
             return
         new_cfg = dlg.get_config()
+        if not dlg.ble_device_forgotten:
+            # A monitor may have connected and been saved while the dialog was open.
+            for key in ("ble_device_address", "ble_device_name"):
+                new_cfg[key] = self.cfg.get(key, "")
         try:
             clients = self._make_osc_clients(new_cfg)
         except Exception as exc:
@@ -1878,8 +1949,10 @@ class MainWindow(QMainWindow):
         self.status_label.setText(f"Status: {starting}")
 
         if src == "polar":
-            self.worker = PolarWorker()
-            self.worker.device_address_signal.connect(self.on_device_address)
+            self.worker = BleWorker(self.cfg.get("ble_device_address", ""),
+                                    self.cfg.get("ble_device_name", ""), self.reconnecting)
+            self.worker.device_connected_signal.connect(self.on_ble_device_connected)
+            self.worker.choose_device_signal.connect(self.on_choose_ble_device)
             self.worker.discovery_rssi_signal.connect(self.on_discovery_rssi)
         elif src == "pulsoid":
             self.worker = PulsoidWorker(token=self.cfg.get("pulsoid_token", ""))
@@ -1925,12 +1998,57 @@ class MainWindow(QMainWindow):
             self.status_label.setText(f"Status: {self._last_status_text}")
         self._refresh_tray_state()
 
-    @Slot(str)
-    def on_device_address(self, addr: str):
+    def _remember_ble_device(self, address: str, name: str):
+        if (address, name) == (self.cfg.get("ble_device_address"), self.cfg.get("ble_device_name")):
+            return
+        self.cfg["ble_device_address"] = address
+        self.cfg["ble_device_name"] = name
+        try:
+            save_config(self.cfg)
+        except OSError:
+            logger.exception("Could not save the selected heart rate monitor.")
+
+    @Slot(str, str)
+    def on_ble_device_connected(self, address: str, name: str):
         if not self._is_current_worker_signal():
             return
-        self.device_address = addr
-        logger.info(f"Polar device address: {addr}")
+        logger.info(f"BLE monitor connected: {name} ({address})")
+        self._remember_ble_device(address, name)
+
+    @Slot(object)
+    def on_choose_ble_device(self, devices):
+        if not self._is_current_worker_signal() or self._choosing_device:
+            return
+        self._reset_reconnect_state()
+        self._handle_source_status("Choose a heart rate monitor")
+        self._choosing_device = True
+        try:
+            choice = self._ask_for_ble_device(devices)
+        finally:
+            self._choosing_device = False
+        # The dialog runs its own event loop, so the app may have moved on meanwhile.
+        if self._shutdown_started or self.current_source != "polar":
+            return
+        if choice is None:
+            if self.worker is None or not self.worker.isRunning():
+                self._handle_source_status("Idle")
+                self._set_connect_button("Connect", True)
+            return
+        self._remember_ble_device(*choice)
+        self.start_worker()
+
+    def _ask_for_ble_device(self, devices):
+        """Return the chosen (address, name), or None if cancelled."""
+        devices = sorted(devices, key=lambda device: device[2], reverse=True)
+        labels = [f"{name} ({address}, {rssi} dBm)" for address, name, rssi in devices]
+        saved = self.cfg.get("ble_device_name", "")
+        prompt = (f"{saved} was not found. Choose another monitor:" if saved
+                  else "Several heart rate monitors are nearby. Choose yours:")
+        label, accepted = QInputDialog.getItem(self, "Heart rate monitor", prompt, labels, 0, False)
+        if not accepted:
+            return None
+        address, name, _ = devices[labels.index(label)]
+        return address, name
 
     @Slot(object)
     def on_discovery_rssi(self, rssi):
@@ -1938,9 +2056,9 @@ class MainWindow(QMainWindow):
             return
         self.discovery_rssi = rssi if isinstance(rssi, int) else None
         if self.discovery_rssi is None:
-            logger.info("Polar discovery RSSI: n/a")
+            logger.info("BLE discovery RSSI: n/a")
         else:
-            logger.info(f"Polar discovery RSSI: {self.discovery_rssi} dBm")
+            logger.info(f"BLE discovery RSSI: {self.discovery_rssi} dBm")
 
     # ---------------------------
     # HR updates
@@ -2067,7 +2185,7 @@ class MainWindow(QMainWindow):
             return
 
         # Mirror the asynchronous BLE/WebSocket phase on the button itself.
-        if lower.startswith("searching for polar"):
+        if lower.startswith("searching for"):
             self._set_connect_button("Searching…", False)
         elif lower.startswith("connecting to") or lower.startswith("connecting to pulsoid"):
             self._set_connect_button("Connecting…", False)

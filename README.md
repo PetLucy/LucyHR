@@ -6,7 +6,7 @@
   <p>Open-source heart rate streaming for VRChat and Discord. ♡</p>
 </div>
 
-LucyHR streams live BPM from a Polar H10, Pulsoid, or an OSC-compatible source to VRChat on Linux and Windows with optional Discord Rich Presence.
+LucyHR streams live BPM from most bluetooth heart rate monitors (BLE), Pulsoid, or an OSC-compatible source to VRChat on Linux and Windows with optional Discord Rich Presence.
 
 <img src="example.png">
 
@@ -36,7 +36,7 @@ python -m venv .venv
 .venv/bin/python lucyhr.py
 ```
 
-On Windows, substitute `.venv\Scripts\python.exe` for `.venv/bin/python`. On Arch Linux, a native package can also provide the dependencies. The app must have access to Bluetooth for the Polar mode. For Pulsoid, provide an access token with `data:heart_rate:read`. 
+On Windows, substitute `.venv\Scripts\python.exe` for `.venv/bin/python`. On Arch Linux, a native package can also provide the dependencies. The app must have access to Bluetooth for the direct bluetooth connection mode. For Pulsoid, provide an access token with `data:heart_rate:read`. 
 
 ## VRChat Avatar Asset
 
@@ -99,7 +99,7 @@ Total expression parameter cost: **9 bits on Quest, 10 bits on PC.**
 
 ### Generated VRChat output
 
-Each source (Polar, Pulsoid, OSC Input / Relay) saves its own output profile. Select a source to edit its settings; changes remain in the dialog when switching sources. Select the intended active source before saving. Parameter names are relative to `/avatar/parameters/`, or can be entered as full avatar OSC addresses.
+Each source (Bluetooth heart rate monitor, Pulsoid, OSC Input / Relay) saves its own output profile. Select a source to edit its settings; changes remain in the dialog when switching sources. Select the intended active source before saving. Parameter names are relative to `/avatar/parameters/`, or can be entered as full avatar OSC addresses.
 
 | Parameter | Default name | Default enabled |
 |---|---|---|
