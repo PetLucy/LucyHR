@@ -20,7 +20,7 @@ NAMES = {"OUTPUT_PREFIX", "OUTPUT_FIELDS", "DEFAULT_CONFIG", "SOURCE_NAMES", "OS
          "OSC_INPUT_CONNECTED_PATH", "OSC_INPUT_EXTRA_PATHS", "OSC_INPUT_DEFAULT_PORT", "DEFAULT_DISCORD_APPLICATION_ID",
          "default_output_profile", "valid_osc_path", "output_address", "relay_address", "enabled_outputs", "relay_inputs",
          "relay_routes", "validate_output_config", "bpm_messages", "reset_messages", "parse_output_ports",
-         "validate_osc_input_config", "load_config", "save_config", "remap_relay_packet"}
+         "validate_osc_input_config", "load_config", "save_config", "remap_relay_packet", "CSV_RETENTION_DAYS"}
 METHODS = {"_send_osc_messages", "send_heart_rate_osc", "_reset_osc_output", "_clear_live_heart_rate",
            "_send_osc_input_connected", "_source_settings_changed"}
 selected = []

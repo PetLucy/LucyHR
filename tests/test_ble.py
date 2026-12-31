@@ -47,17 +47,31 @@ class FakeScanner:
 class FakeClient:
     connected = []
     packet = b"\x00\x48"
+    battery = None  # percent, or None for a monitor without the battery service
+    battery_notify = None  # callback, once subscribed
+    battery_notify_allowed = True
 
     def __init__(self, device, **_):
         self.device, self.is_connected = device, False
+        self.services = SimpleNamespace(get_characteristic=lambda uuid: (
+            uuid if uuid == appmod.BATTERY_CHAR_UUID and self.battery is not None else None))
 
     async def connect(self):
         self.is_connected = True
         self.connected.append(self.device.address)
 
     async def start_notify(self, uuid, callback):
+        if uuid == appmod.BATTERY_CHAR_UUID:
+            if not self.battery_notify_allowed:
+                raise RuntimeError("NotPermitted")
+            type(self).battery_notify = staticmethod(callback)
+            return
         assert uuid == appmod.HR_CHAR_UUID
         callback(None, bytearray(self.packet))
+
+    async def read_gatt_char(self, uuid):
+        assert uuid == appmod.BATTERY_CHAR_UUID
+        return bytearray([self.battery])
 
     async def disconnect(self): self.is_connected = False
 
@@ -76,6 +90,9 @@ class BleTests(unittest.TestCase):
     def setUp(self):
         FakeClient.connected = []
         FakeClient.packet = b"\x00\x48"
+        FakeClient.battery = FakeClient.battery_notify = None
+        FakeClient.battery_notify_allowed = True
+        appmod.EXTREMES_FILE.unlink(missing_ok=True)
         appmod.CONFIG_FILE.unlink(missing_ok=True)
         for patch in (mock.patch.object(appmod, "BleakScanner", FakeScanner),
                       mock.patch.object(appmod, "BleakClient", FakeClient),
@@ -174,6 +191,34 @@ class BleTests(unittest.TestCase):
         self.assertEqual(dialog.get_config()["ble_device_address"], "")
         self.assertTrue(self.window._source_settings_changed(dialog.get_config()))
         self.assertFalse(dialog.forget_device.isEnabled())
+
+    def test_battery_shown_updated_and_hidden_on_stop(self):
+        FakeClient.battery = 91
+        self.connect(COOSPO)
+        label = self.window.battery_label
+        self.assertTrue(eventually(lambda: label.text() == "Battery level 91%"))
+        self.assertFalse(label.isHidden())
+        FakeClient.battery_notify(None, bytearray([90]))
+        self.assertTrue(eventually(lambda: self.window.battery_level == 90))
+        FakeClient.battery_notify(None, bytearray([255]))  # not a percentage
+        APP.processEvents()
+        self.assertEqual(self.window.battery_level, 90)
+        self.window.stop_worker()
+        self.assertTrue(label.isHidden())
+        self.assertIsNone(self.window.battery_level)
+
+    def test_battery_polled_without_notifications(self):
+        FakeClient.battery, FakeClient.battery_notify_allowed = 55, False
+        with mock.patch.object(appmod, "BATTERY_POLL_SECONDS", 0.02):
+            self.connect(COOSPO)
+            self.assertTrue(eventually(lambda: self.window.battery_level == 55))
+            FakeClient.battery = 54
+            self.assertTrue(eventually(lambda: self.window.battery_level == 54))
+
+    def test_battery_hidden_when_not_reported(self):
+        self.connect(COOSPO)
+        self.assert_streaming(COOSPO)
+        self.assertTrue(self.window.battery_label.isHidden())
 
 
 if __name__ == "__main__":

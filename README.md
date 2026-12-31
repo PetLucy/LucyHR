@@ -120,6 +120,10 @@ The **Forwarded OSC parameters** table displays each configured incoming address
 
 An input HR mapped to the same address as the generated BPM is sent once, with the generated integer BPM taking precedence. Other address collisions are rejected. Renamed messages retain their original OSC argument bytes; unchanged allowed bundles are retained, while filtered/renamed bundles are emitted as individual messages (as with the original mixed-bundle filtering behavior). Connection status is synthesized on stream start/loss if needed, using the mapped connection address. Only configured addresses may be relayed.
 
+### Tray
+
+Closing or minimizing the window hides LucyHR to the system tray by default; use **Quit** in the tray menu to exit. Both can be turned off in Settings. Without a system tray, the window closes and minimizes normally. Wayland does not tell apps when the desktop minimizes them, so minimize to tray may have no effect there.
+
 ## Automation
 
 ```sh

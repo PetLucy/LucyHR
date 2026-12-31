@@ -15,7 +15,9 @@ import threading
 import socket
 import ipaddress
 import copy
+import re
 import signal
+from collections import deque
 from importlib.metadata import version as package_version, PackageNotFoundError
 from datetime import datetime
 from pathlib import Path
@@ -75,7 +77,7 @@ from PySide6.QtWidgets import (
     QSystemTrayIcon, QMenu, QCheckBox, QSpinBox, QGridLayout, QGroupBox,
     QTableWidget, QTableWidgetItem, QHeaderView, QScrollArea, QInputDialog
 )
-from PySide6.QtCore import QCoreApplication, QThread, Signal, Slot, Qt, QTimer, QUrl
+from PySide6.QtCore import QCoreApplication, QEvent, QThread, Signal, Slot, Qt, QTimer, QUrl
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtGui import QDesktopServices, QIcon, QAction
 
@@ -105,6 +107,8 @@ except ImportError:
 APP_VERSION = "1.0"
 HR_SERVICE_UUID = "0000180d-0000-1000-8000-00805f9b34fb"
 HR_CHAR_UUID = "00002a37-0000-1000-8000-00805f9b34fb"
+BATTERY_CHAR_UUID = "00002a19-0000-1000-8000-00805f9b34fb"
+BATTERY_POLL_SECONDS = 5 * 60
 BLE_SCAN_TIMEOUT_SECONDS = 10
 BLE_SCAN_SETTLE_SECONDS = 3            # after the first monitor appears, wait for others nearby
 PULSOID_WS_URL = "wss://dev.pulsoid.net/api/v1/data/real_time?access_token={token}"
@@ -134,6 +138,11 @@ CONFIG_FILE = APP_CONFIG_DIR / "config.json"
 LOG_DIR = Path.home() / ".local/share/LucyHR/logs"
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 LOG_FILE = LOG_DIR / "lucyhr.log"
+CSV_DIR = LOG_DIR / "csv"
+EXTREMES_FILE = LOG_DIR.parent / "hr_24h.json"
+
+EXTREMES_WINDOW_SECONDS = 24 * 60 * 60
+CSV_RETENTION_DAYS = (0, 30, 90, 180, 365)  # 0 = never delete
 
 OUTPUT_PREFIX = "/avatar/parameters/"
 OUTPUT_FIELDS = {
@@ -167,6 +176,10 @@ DEFAULT_CONFIG = {
     "theme": "dark",          # "dark" or "light"
     "discord_rpc_enabled": True,
     "discord_application_id": DEFAULT_DISCORD_APPLICATION_ID,
+    "close_to_tray": True,
+    "minimize_to_tray": True,
+    "csv_log_enabled": False,
+    "csv_retention_days": 0,  # one of CSV_RETENTION_DAYS; 0 = never delete
 }
 
 
@@ -433,6 +446,11 @@ def load_config() -> dict:
             if not isinstance(cfg.get(key), str):
                 cfg[key] = ""
         cfg["discord_rpc_enabled"] = bool(cfg.get("discord_rpc_enabled", True))
+        for key in ("close_to_tray", "minimize_to_tray", "csv_log_enabled"):
+            cfg[key] = bool(cfg[key])
+        # Never guess at a deletion period: anything unrecognized means "never".
+        if type(cfg["csv_retention_days"]) is not int or cfg["csv_retention_days"] not in CSV_RETENTION_DAYS:
+            cfg["csv_retention_days"] = 0
         if not isinstance(cfg.get("discord_application_id", ""), str) or not cfg.get("discord_application_id", "").strip():
             # Migrate older configs that stored an empty development/test App ID.
             cfg["discord_application_id"] = DEFAULT_DISCORD_APPLICATION_ID
@@ -469,6 +487,133 @@ logger.propagate = False
 
 for _note in _QT_ENV_NOTES:
     logger.info("Qt environment bootstrap: %s", _note)
+
+
+# -----------------------
+# Rolling 24-hour high / low
+# -----------------------
+class RollingExtremes:
+    """High and low BPM over the last 24 hours, kept across restarts.
+
+    Each deque holds only readings that are, or could still become, the extreme once
+    older ones expire, so memory stays small however long the app runs.
+    """
+    def __init__(self, path):
+        self.path = path
+        self.highs = deque()  # (timestamp, bpm), bpm never increasing
+        self.lows = deque()   # (timestamp, bpm), bpm never decreasing
+        self.dirty = False
+        self._load()
+
+    @staticmethod
+    def _push(entries, ts, bpm, sign):
+        while entries and (bpm - entries[-1][1]) * sign > 0:
+            entries.pop()
+        # Repeats are kept so the value survives its first occurrence expiring,
+        # but one per minute is plenty.
+        if entries and entries[-1][1] == bpm and 0 <= ts - entries[-1][0] < 60:
+            return
+        entries.append((ts, bpm))
+
+    def add(self, ts, bpm):
+        self._push(self.highs, ts, bpm, 1)
+        self._push(self.lows, ts, bpm, -1)
+        self.dirty = True
+
+    def current(self, now):
+        """Return ((timestamp, bpm), (timestamp, bpm)) for high and low, or None for each."""
+        for entries in (self.highs, self.lows):
+            while entries and entries[0][0] <= now - EXTREMES_WINDOW_SECONDS:
+                entries.popleft()
+        return (self.highs[0] if self.highs else None, self.lows[0] if self.lows else None)
+
+    def _load(self):
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            now = time.time()
+            for key, sign in (("highs", 1), ("lows", -1)):
+                for ts, bpm in data[key]:
+                    if type(bpm) is int and bpm > 0 and now - EXTREMES_WINDOW_SECONDS < float(ts) <= now:
+                        self._push(getattr(self, key), float(ts), bpm, sign)
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            logger.warning("Ignoring unreadable 24-hour high/low history: %s", exc)
+            self.highs.clear()
+            self.lows.clear()
+
+    def save(self):
+        if not self.dirty:
+            return
+        self.current(time.time())
+        temporary = self.path.with_suffix(".tmp")
+        try:
+            temporary.write_text(json.dumps({"highs": list(self.highs), "lows": list(self.lows)}),
+                                 encoding="utf-8")
+            temporary.replace(self.path)
+            self.dirty = False
+        except OSError as exc:
+            logger.warning("Could not save 24-hour high/low history: %s", exc)
+
+
+# -----------------------
+# CSV heart rate log
+# -----------------------
+class CsvLog:
+    """One CSV file per app run, created when the first reading arrives."""
+    NAME_PATTERN = re.compile(r"lucyhr_\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d\.csv")
+
+    def __init__(self, directory):
+        self.directory = directory
+        self.path = None
+        self.file = None
+        self.failed = False
+
+    def write(self, ts, bpm, battery):
+        if self.failed:
+            return
+        when = datetime.fromtimestamp(ts)
+        try:
+            if self.file is None:
+                self.directory.mkdir(parents=True, exist_ok=True)
+                if self.path is None:
+                    self.path = self.directory / f"lucyhr_{when:%Y-%m-%d_%H-%M-%S}.csv"
+                # Line buffered, so a crash loses at most the row being written.
+                self.file = open(self.path, "a", encoding="utf-8", newline="", buffering=1)
+                if self.file.tell() == 0:
+                    self.file.write("Timestamp,BPM,Battery Level\n")
+                logger.info("Writing CSV log: %s", self.path)
+            self.file.write(f"{when:%Y-%m-%d %H:%M:%S},{bpm},{'' if battery is None else battery}\n")
+        except OSError as exc:
+            logger.error("CSV logging stopped: %s", exc)
+            self.close()
+            self.failed = True  # retried when settings are saved or the app restarts
+
+    def close(self):
+        if self.file is not None:
+            try:
+                self.file.close()
+            except OSError as exc:
+                logger.error("Error closing CSV log: %s", exc)
+            self.file = None
+
+    def cull(self, days):
+        """Delete LucyHR's own CSV logs last written more than `days` ago; 0 keeps everything."""
+        if days <= 0 or not self.directory.is_dir():
+            return
+        cutoff = time.time() - days * 24 * 60 * 60
+        removed = 0
+        try:
+            for path in list(self.directory.iterdir()):
+                if path == self.path or not self.NAME_PATTERN.fullmatch(path.name):
+                    continue
+                if path.is_file() and path.stat().st_mtime < cutoff:
+                    path.unlink()
+                    removed += 1
+        except OSError as exc:
+            logger.error("Error deleting old CSV logs: %s", exc)
+        if removed:
+            logger.info("Deleted %s CSV log(s) older than %s days.", removed, days)
 
 
 # -----------------------
@@ -524,6 +669,7 @@ class BleWorker(QThread):
     device_connected_signal = Signal(str, str)  # address, name
     choose_device_signal = Signal(object)  # list of (address, name, rssi); worker then ends
     discovery_rssi_signal = Signal(object)  # int or None; RSSI captured during discovery only
+    battery_signal = Signal(int)  # percent; never emitted if the monitor doesn't report it
 
     def __init__(self, device_address="", device_name="", reconnecting=False):
         super().__init__()
@@ -605,6 +751,7 @@ class BleWorker(QThread):
                 pass
 
         client = BleakClient(device, timeout=20.0, disconnected_callback=handle_disconnect)
+        battery_task = None
         try:
             await client.connect()
             logger.info("Connected. Starting HR notifications.")
@@ -626,6 +773,8 @@ class BleWorker(QThread):
             await client.start_notify(HR_CHAR_UUID, handle_hr)
             self.device_connected_signal.emit(device.address, name)
             self.status_signal.emit("Connected. Streaming heart rate...")
+            # Separate task: a slow or missing battery service must not affect heart rate.
+            battery_task = asyncio.create_task(self.watch_battery(client))
 
             # Cancellation from stop() interrupts this immediately. A real BLE disconnect wakes it too.
             await disconnected.wait()
@@ -644,11 +793,37 @@ class BleWorker(QThread):
             logger.error(f"Connection error: {e}\n{tb}")
             self.status_signal.emit(f"Connection error: {e}")
         finally:
+            if battery_task is not None:
+                battery_task.cancel()
             if client.is_connected:
                 try:
                     await client.disconnect()
                 except Exception:
                     logger.exception("Error while disconnecting BLE monitor during worker cleanup.")
+
+    async def watch_battery(self, client):
+        """Report the optional standard Battery Level; any failure just leaves it unreported."""
+        def handle_battery(_, data):
+            if data and data[0] <= 100:
+                self.battery_signal.emit(data[0])
+
+        try:
+            if client.services.get_characteristic(BATTERY_CHAR_UUID) is None:
+                logger.info("Monitor does not report a battery level.")
+                return
+            try:
+                await client.start_notify(BATTERY_CHAR_UUID, handle_battery)
+            except Exception as exc:
+                # Optional for monitors, and BlueZ may reserve it for itself.
+                logger.info("No battery notifications, polling only: %s", exc)
+            while True:
+                try:
+                    handle_battery(None, await client.read_gatt_char(BATTERY_CHAR_UUID))
+                except Exception as exc:
+                    logger.info("Could not read battery level: %s", exc)
+                await asyncio.sleep(BATTERY_POLL_SECONDS)
+        except Exception as exc:
+            logger.warning("Battery monitoring stopped: %s", exc)
 
     async def scan(self):
         """Return {casefolded address: (device, name, rssi)} for heart rate monitors in range.
@@ -1163,6 +1338,29 @@ class SettingsDialog(QDialog):
         self.discord_application_id = QLineEdit()
         self.discord_application_id.setText(self.cfg.get("discord_application_id", DEFAULT_DISCORD_APPLICATION_ID))
         self.discord_application_id.setPlaceholderText("Discord Application ID")
+        self.reset_discord_id = QPushButton("Reset")
+        self.reset_discord_id.setToolTip("Restore the default LucyHR Discord App ID.")
+        self.reset_discord_id.clicked.connect(
+            lambda: self.discord_application_id.setText(DEFAULT_DISCORD_APPLICATION_ID))
+        discord_id_row = QHBoxLayout()
+        discord_id_row.addWidget(self.discord_application_id)
+        discord_id_row.addWidget(self.reset_discord_id)
+
+        self.close_to_tray = QCheckBox("Close to tray")
+        self.close_to_tray.setChecked(self.cfg.get("close_to_tray", True))
+        self.close_to_tray.setToolTip("Closing the window keeps LucyHR running. Use Quit in the tray menu to exit.")
+        self.minimize_to_tray = QCheckBox("Minimize to tray")
+        self.minimize_to_tray.setChecked(self.cfg.get("minimize_to_tray", True))
+        self.minimize_to_tray.setToolTip("On Wayland, some desktops do not tell apps when they are minimized.")
+
+        self.csv_log_enabled = QCheckBox("Save heart rate to a CSV file each run")
+        self.csv_log_enabled.setChecked(self.cfg.get("csv_log_enabled", False))
+        self.csv_log_enabled.setToolTip(str(CSV_DIR))
+        self.csv_retention = QComboBox()
+        for days in CSV_RETENTION_DAYS:
+            self.csv_retention.addItem(f"{days} days" if days else "Never", days)
+        self.csv_retention.setCurrentIndex(max(0, self.csv_retention.findData(self.cfg.get("csv_retention_days", 0))))
+        self.csv_retention.setToolTip("Permanently deletes old CSV logs when you save settings, at startup, and daily.")
 
         form.addRow("Data source", self.source_combo)
         form.addRow("Saved monitor", self.forget_device)
@@ -1183,7 +1381,11 @@ class SettingsDialog(QDialog):
         self._form = form
         form.addRow("Theme", self.theme_combo)
         form.addRow("Discord", self.discord_rpc_enabled)
-        form.addRow("Discord App ID", self.discord_application_id)
+        form.addRow("Discord App ID", discord_id_row)
+        form.addRow("Window", self.close_to_tray)
+        form.addRow("", self.minimize_to_tray)
+        form.addRow("CSV logging", self.csv_log_enabled)
+        form.addRow("Delete CSV logs older than", self.csv_retention)
 
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self._validate_and_accept)
@@ -1271,6 +1473,7 @@ class SettingsDialog(QDialog):
                        self.osc_input_extra_paths, self.osc_input_relay, self.osc_input_hint, self.relay_group):
             self._form.setRowVisible(widget, src == "osc_input")
         self.discord_application_id.setEnabled(self.discord_rpc_enabled.isChecked())
+        self.reset_discord_id.setEnabled(self.discord_rpc_enabled.isChecked())
         # Keep the scrollable settings window at its current size.
 
     def _validate_and_accept(self):
@@ -1309,6 +1512,10 @@ class SettingsDialog(QDialog):
         cfg["theme"] = self.theme_combo.currentData()
         cfg["discord_rpc_enabled"] = self.discord_rpc_enabled.isChecked()
         cfg["discord_application_id"] = self.discord_application_id.text().strip() or DEFAULT_DISCORD_APPLICATION_ID
+        cfg["close_to_tray"] = self.close_to_tray.isChecked()
+        cfg["minimize_to_tray"] = self.minimize_to_tray.isChecked()
+        cfg["csv_log_enabled"] = self.csv_log_enabled.isChecked()
+        cfg["csv_retention_days"] = self.csv_retention.currentData()
         return cfg
 
 
@@ -1342,6 +1549,10 @@ class MainWindow(QMainWindow):
         # HR / watchdog state
         self.last_hr_time = None
         self.last_hr_value = None
+        self.battery_level = None
+        self.extremes = RollingExtremes(EXTREMES_FILE)
+        self.csv_log = CsvLog(CSV_DIR)
+        self._cull_csv_logs()
         self._output_dirty = False
         self._last_relay_connected = None
         self.reconnect_timeout = 30
@@ -1409,10 +1620,33 @@ class MainWindow(QMainWindow):
         self.hr_label.setAlignment(Qt.AlignLeft)
         self.hr_label.setStyleSheet("font-size: 24px; font-weight: bold;")
 
-        hr_row = QHBoxLayout()
-        hr_row.addWidget(self.hr_label)
-        hr_row.addStretch(1)
-        hr_row.addWidget(self.live_btn)
+        # Battery level, shown only while a BLE monitor reports one
+        self.battery_label = QLabel()
+        self.battery_label.hide()
+
+        # Rolling 24-hour high / low
+        self.high_label = QLabel()
+        self.low_label = QLabel()
+
+        status_row = QHBoxLayout()
+        status_row.addWidget(self.status_label)
+        status_row.addSpacing(6)
+        status_row.addWidget(self.battery_label)
+        status_row.addStretch(1)
+
+        left_column = QVBoxLayout()
+        left_column.addLayout(status_row)
+        left_column.addWidget(self.hr_label)
+        left_column.addStretch(1)
+
+        right_column = QVBoxLayout()
+        right_column.setSpacing(2)
+        for widget in (self.high_label, self.low_label, self.live_btn):
+            right_column.addWidget(widget, 0, Qt.AlignRight)
+
+        info_row = QHBoxLayout()
+        info_row.addLayout(left_column, 1)
+        info_row.addLayout(right_column)
 
         # Graph
         time_axis = TimeAxis(orientation="bottom")
@@ -1429,9 +1663,8 @@ class MainWindow(QMainWindow):
 
         layout = QVBoxLayout()
         layout.addLayout(top_row)
-        layout.addWidget(self.status_label)
-        layout.addLayout(hr_row)
-        layout.addWidget(self.plot)
+        layout.addLayout(info_row)
+        layout.addWidget(self.plot, 1)
 
         container = QWidget()
         container.setLayout(layout)
@@ -1439,6 +1672,7 @@ class MainWindow(QMainWindow):
 
         self.apply_theme()
         self.update_live_button()
+        self._refresh_extremes()
         self._setup_tray()
 
         # Timers
@@ -1448,7 +1682,14 @@ class MainWindow(QMainWindow):
 
         self.heartbeat_timer = QTimer()
         self.heartbeat_timer.timeout.connect(self.log_heartbeat_status)
+        self.heartbeat_timer.timeout.connect(self._refresh_extremes)
+        self.heartbeat_timer.timeout.connect(self.extremes.save)
         self.heartbeat_timer.start(60000)
+
+        # The app can stay in the tray for weeks, so startup alone isn't enough.
+        self.csv_cull_timer = QTimer()
+        self.csv_cull_timer.timeout.connect(self._cull_csv_logs)
+        self.csv_cull_timer.start(24 * 60 * 60 * 1000)
 
         self.snapback_timer = QTimer()
         self.snapback_timer.timeout.connect(self.check_snapback)
@@ -1591,6 +1832,23 @@ class MainWindow(QMainWindow):
             self.showMinimized()
         self._update_tray_menu_text()
 
+    def _can_hide_to_tray(self):
+        # Checked each time: without a visible tray icon there is no obvious way back.
+        return (self.tray_icon is not None and not self._shutdown_started
+                and QSystemTrayIcon.isSystemTrayAvailable())
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if (event.type() == QEvent.Type.WindowStateChange and self.isMinimized()
+                and self.cfg.get("minimize_to_tray", True)
+                and QApplication.activeModalWidget() is None and self._can_hide_to_tray()):
+            # Hide after the window system has finished handling the minimize.
+            QTimer.singleShot(0, self._hide_if_minimized)
+
+    def _hide_if_minimized(self):
+        if self.isMinimized() and self._can_hide_to_tray():
+            self.hide_to_tray()
+
     def request_connect(self):
         # A waiting OSC receiver is already connected in the automation sense.
         if isinstance(self.worker, OscInputWorker) and self.worker.isRunning():
@@ -1631,12 +1889,14 @@ class MainWindow(QMainWindow):
         self._shutdown_started = True
         logger.info("LucyHR shutting down.")
         self._reset_reconnect_state()
-        for timer_name in ("watchdog", "heartbeat_timer", "snapback_timer", "tray_state_timer"):
+        for timer_name in ("watchdog", "heartbeat_timer", "snapback_timer", "tray_state_timer", "csv_cull_timer"):
             timer = getattr(self, timer_name, None)
             if timer is not None:
                 timer.stop()
         self._clear_live_heart_rate()
         self.stop_worker()
+        self.csv_log.close()
+        self.extremes.save()
         self._stop_discord_presence()
         for client in self.osc_clients:
             client.close()
@@ -1727,6 +1987,10 @@ class MainWindow(QMainWindow):
             self._reset_osc_output()
         self.cfg = new_cfg
         save_config(self.cfg)
+        self.csv_log.failed = False
+        if not self.cfg["csv_log_enabled"]:
+            self.csv_log.close()
+        self._cull_csv_logs()
         self.dark_mode = self.cfg.get("theme") == "dark"
         self.apply_theme()
         self._replace_osc_clients(clients)
@@ -1892,6 +2156,26 @@ class MainWindow(QMainWindow):
             self.discord_worker.clear_heart_rate()
         self._refresh_tray_state()
 
+    def _set_battery_level(self, level):
+        self.battery_level = level
+        self.battery_label.setText("" if level is None else f"Battery level {level}%")
+        self.battery_label.setVisible(level is not None)
+
+    @Slot(int)
+    def on_battery_update(self, level):
+        if self._is_current_worker_signal():
+            self._set_battery_level(level)
+
+    def _refresh_extremes(self):
+        for label, name, entry in zip((self.high_label, self.low_label), ("High", "Low"),
+                                      self.extremes.current(time.time())):
+            value = "--" if entry is None else (
+                f"{entry[1]} BPM @ {datetime.fromtimestamp(entry[0]):%H:%M:%S}")
+            label.setText(f"24HR {name}: {value}")
+
+    def _cull_csv_logs(self):
+        self.csv_log.cull(self.cfg.get("csv_retention_days", 0))
+
     def _is_current_worker_signal(self):
         sender = self.sender()
         return not self._shutdown_started and self.worker is not None and sender is self.worker
@@ -1901,6 +2185,7 @@ class MainWindow(QMainWindow):
         if not worker:
             return True
         self._clear_live_heart_rate()
+        self._set_battery_level(None)
         # All workers implement stop(); asyncio workers cancel their task, while
         # the UDP worker wakes at most 250 ms later and closes its socket.
         try:
@@ -1954,6 +2239,7 @@ class MainWindow(QMainWindow):
             self.worker.device_connected_signal.connect(self.on_ble_device_connected)
             self.worker.choose_device_signal.connect(self.on_choose_ble_device)
             self.worker.discovery_rssi_signal.connect(self.on_discovery_rssi)
+            self.worker.battery_signal.connect(self.on_battery_update)
         elif src == "pulsoid":
             self.worker = PulsoidWorker(token=self.cfg.get("pulsoid_token", ""))
         elif src == "osc_input":
@@ -1988,6 +2274,7 @@ class MainWindow(QMainWindow):
         self.worker.wait()
         self.worker = None
         self._clear_live_heart_rate()
+        self._set_battery_level(None)
         if self.reconnecting:
             if not self._reconnect_scheduled:
                 self.reconnect()
@@ -2084,6 +2371,11 @@ class MainWindow(QMainWindow):
         self.x_data.append(now_ts)
         self.y_data.append(bpm)
         self.curve.setData(self.x_data, self.y_data)
+
+        self.extremes.add(now_ts, bpm)
+        self._refresh_extremes()
+        if self.cfg.get("csv_log_enabled", False):
+            self.csv_log.write(now_ts, bpm, self.battery_level)
 
         logger.info(f"HR {bpm} bpm (source={self.current_source})")
 
@@ -2307,6 +2599,12 @@ class MainWindow(QMainWindow):
             logger.warning(f"Worker is running, but no heart rate received yet. source={self.current_source}")
 
     def closeEvent(self, event):
+        # Never block an actual quit or the desktop session ending.
+        if (self.cfg.get("close_to_tray", True) and self._can_hide_to_tray()
+                and not QApplication.instance().isSavingSession()):
+            event.ignore()
+            self.hide_to_tray()
+            return
         self.shutdown()
         event.accept()
         QApplication.instance().quit()
