@@ -74,8 +74,8 @@ from PySide6.QtWidgets import (
     QApplication, QMainWindow, QPushButton, QLabel,
     QVBoxLayout, QHBoxLayout, QWidget, QMessageBox,
     QDialog, QFormLayout, QLineEdit, QComboBox, QDialogButtonBox,
-    QSystemTrayIcon, QMenu, QCheckBox, QSpinBox, QGridLayout, QGroupBox,
-    QTableWidget, QTableWidgetItem, QHeaderView, QScrollArea, QInputDialog
+    QSystemTrayIcon, QMenu, QCheckBox, QSpinBox, QGroupBox, QSizePolicy,
+    QTableWidget, QHeaderView, QScrollArea, QInputDialog
 )
 from PySide6.QtCore import QCoreApplication, QEvent, QThread, Signal, Slot, Qt, QTimer, QUrl
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
@@ -145,16 +145,48 @@ EXTREMES_WINDOW_SECONDS = 24 * 60 * 60
 CSV_RETENTION_DAYS = (0, 30, 90, 180, 365)  # 0 = never delete
 
 OUTPUT_PREFIX = "/avatar/parameters/"
-OUTPUT_FIELDS = {
-    "bpm": ("Heart rate (BPM)", "hr/heart_rate"),
-    "hundreds": ("Hundreds digit", "hr/hundreds_hr"),
-    "tens": ("Tens digit", "hr/tens_hr"),
-    "ones": ("Ones digit", "hr/ones_hr"),
+OSC_TYPE_LABELS = {bool: "Bool", int: "Int", float: "Float", str: "Text"}
+OUTPUT_TYPES = {"int": "Int", "bool": "Bool", "float": "Float (-1 to 1)", "float01": "Float (0 to 1)"}
+# What can be sent: label, then {allowed type: suggested parameter name}. The first type is the default.
+OUTPUT_VALUES = {
+    "bpm": ("Heart rate", {"int": "hr/heart_rate", "float": "floatHR", "float01": "floatHR"}),
+    "connected": ("Connected", {"bool": "isHRConnected", "int": "isHRConnected"}),
+    "hundreds": ("Hundreds digit", {"int": "hr/hundreds_hr"}),
+    "tens": ("Tens digit", {"int": "hr/tens_hr"}),
+    "ones": ("Ones digit", {"int": "hr/ones_hr"}),
+    "battery": ("Battery", {"int": "HRBattery", "float01": "HRBatteryFloat"}),
+    "beat_pulse": ("Beat (blip)", {"bool": "isHRBeat"}),
+    "beat_toggle": ("Beat (flip)", {"bool": "HeartBeatToggle"}),
+}
+BEAT_VALUES = ("beat_pulse", "beat_toggle")
+STATUS_VALUES = ("connected", *BEAT_VALUES)  # describe the live stream, so always cleared when it ends
+OUTPUT_PRESETS = {
+    "lucyhr": ("LucyHR asset (default)", (("bpm", "int", "hr/heart_rate"),)),
+    "iron_heart": ("iron-heart compatible", (
+        ("bpm", "int", "HR"), ("bpm", "float", "floatHR"), ("connected", "bool", "isHRConnected"),
+        ("beat_pulse", "bool", "isHRBeat"), ("beat_toggle", "bool", "HeartBeatToggle"),
+        ("battery", "int", "HRBattery"), ("battery", "float01", "HRBatteryFloat"))),
 }
 
+BEAT_PULSE_MS = 100
+BEAT_MIN_INTERVAL_MS = 200     # 300 BPM
+BEAT_MAX_INTERVAL_MS = 3000    # 20 BPM
+RR_MAX_AGE_SECONDS = 5         # then fall back to timing beats from BPM
+
+
+def value_available(value, source):
+    """Only Bluetooth monitors report a battery level to LucyHR."""
+    return value in OUTPUT_VALUES and (value != "battery" or source == "polar")
+
+
+def preset_profile(preset, source, taken=()):
+    """Rows for a preset, leaving out anything unavailable or already sent by the relay."""
+    return [{"value": value, "type": kind, "name": name} for value, kind, name in OUTPUT_PRESETS[preset][1]
+            if value_available(value, source) and OUTPUT_PREFIX + name not in taken]
+
+
 def default_output_profile():
-    return {key: {"name": name, "enabled": key == "bpm"}
-            for key, (_, name) in OUTPUT_FIELDS.items()}
+    return preset_profile("lucyhr", "polar")
 
 DEFAULT_CONFIG = {
     "source": "polar",        # "polar" (any BLE monitor), "pulsoid", or "osc_input"
@@ -223,6 +255,17 @@ def output_address(name):
     return address
 
 
+def expand_address(name):
+    """Full address for a name typed in settings; validation happens separately."""
+    name = name.strip()
+    return name if not name or name.startswith("/") else OUTPUT_PREFIX + name
+
+
+def short_address(address):
+    """What settings shows: names without the usual avatar prefix."""
+    return address.removeprefix(OUTPUT_PREFIX) or address
+
+
 def relay_address(name):
     # Relay also supports explicit non-avatar OSC paths, as in the original receiver.
     name = name.strip() if isinstance(name, str) else ""
@@ -232,10 +275,42 @@ def relay_address(name):
     return address
 
 
-def enabled_outputs(cfg, source):
+def normalize_output_profile(saved, source):
+    """Return valid rows from a saved profile, converting the original fixed-field format."""
+    if isinstance(saved, dict):
+        saved = [{"value": key, "type": "int", "name": row.get("name")}
+                 for key, row in ((key, saved.get(key, {})) for key in ("bpm", "hundreds", "tens", "ones"))
+                 if isinstance(row, dict) and row.get("enabled", key == "bpm")]
+    if not isinstance(saved, list):
+        return default_output_profile()
+    rows = []
+    for row in saved:
+        if (not isinstance(row, dict) or not isinstance(row.get("value"), str)
+                or not value_available(row["value"], source)):
+            continue
+        types = OUTPUT_VALUES[row["value"]][1]
+        kind = row.get("type")
+        if not isinstance(kind, str) or kind not in types:
+            kind = next(iter(types))
+        name = row.get("name")
+        try:
+            output_address(name)
+        except ValueError:
+            name = types[kind]
+        rows.append({"value": row["value"], "type": kind, "name": name})
+    return rows
+
+
+def output_rows(cfg, source):
+    """Return [(value, type, address)] for everything generated for this source."""
     profile = cfg.get("osc_output_profiles", {}).get(source, default_output_profile())
-    return {key: output_address(row["name"]) for key, row in profile.items()
-            if key in OUTPUT_FIELDS and row.get("enabled")}
+    return [(row["value"], row["type"], output_address(row["name"])) for row in profile
+            if value_available(row["value"], source)]
+
+
+def generated_bpm_addresses(cfg):
+    """Integer BPM outputs, which may share an address with the relayed heart rate."""
+    return {address for value, kind, address in output_rows(cfg, "osc_input") if (value, kind) == ("bpm", "int")}
 
 
 def relay_inputs(cfg):
@@ -257,30 +332,80 @@ def relay_routes(cfg):
 
 def validate_output_config(cfg):
     for source in SOURCE_NAMES:
-        outputs = enabled_outputs(cfg, source)
-        if len(set(outputs.values())) != len(outputs):
-            raise ValueError(f"Duplicate output names in {SOURCE_NAMES[source]}.")
+        addresses = [address for _, _, address in output_rows(cfg, source)]
+        for address in addresses:
+            if addresses.count(address) > 1:
+                raise ValueError(f"{SOURCE_NAMES[source]} sends {address} more than once. Rename or remove one.")
     routes = relay_routes(cfg)
     if len(set(routes.values())) != len(routes):
         raise ValueError("Two relay inputs cannot share the same outgoing address.")
-    outputs = enabled_outputs(cfg, "osc_input")
+    outputs = {address for _, _, address in output_rows(cfg, "osc_input")}
     for path, target in routes.items():
-        if target in outputs.values() and not (path == cfg.get("osc_input_hr_path") and target == outputs.get("bpm")):
-            raise ValueError(f"Relay target {target} conflicts with a generated output. Rename or disable one.")
+        if target in outputs and not (path == cfg.get("osc_input_hr_path") and target in generated_bpm_addresses(cfg)):
+            raise ValueError(f"{target} is already being forwarded in OSC Input / Relay. "
+                             "Rename or remove the one you added, or stop forwarding it.")
 
 
-def bpm_messages(cfg, source, bpm):
-    values = {"bpm": bpm, "hundreds": (bpm // 100) % 10, "tens": (bpm // 10) % 10, "ones": bpm % 10}
-    return [(path, values[key]) for key, path in enabled_outputs(cfg, source).items()]
+def output_value(value, kind, bpm, battery=0):
+    if value == "bpm":
+        if kind == "int":
+            return bpm
+        fraction = min(bpm, 255) / 255
+        return fraction if kind == "float01" else fraction * 2 - 1
+    if value == "connected":
+        return bpm > 0 if kind == "bool" else int(bpm > 0)
+    if value == "battery":
+        return battery if kind == "int" else battery / 100
+    return (bpm // {"hundreds": 100, "tens": 10, "ones": 1}[value]) % 10
+
+
+def bpm_messages(cfg, source, bpm, battery=None):
+    """Messages for one live reading. Beats are timed separately; unknown battery is not sent."""
+    rows = [row for row in output_rows(cfg, source)
+            if row[0] not in BEAT_VALUES and not (row[0] == "battery" and battery is None)]
+    # Connected goes last, so an asset never appears before it has a number to show.
+    rows.sort(key=lambda row: row[0] == "connected")
+    return [(address, output_value(value, kind, bpm, battery)) for value, kind, address in rows]
+
+
+def beat_messages(cfg, source, pulse, toggle):
+    state = {"beat_pulse": pulse, "beat_toggle": toggle}
+    return [(address, state[value]) for value, _, address in output_rows(cfg, source) if value in state]
 
 
 def reset_messages(cfg, source):
-    messages = dict(bpm_messages(cfg, source, 0))
-    if source == "osc_input":
-        target = relay_routes(cfg).get(cfg.get("osc_input_hr_path"))
-        if target:
-            messages[target] = 0
+    """Messages that end a stream. Status always clears; numbers only if the user wants zeros."""
+    rows = output_rows(cfg, source)
+    messages = {address: False if value in BEAT_VALUES else output_value(value, kind, 0)
+                for value, kind, address in rows if value in STATUS_VALUES}
+    if cfg.get("zero_on_disconnect", True):
+        messages.update((address, output_value(value, kind, 0))
+                        for value, kind, address in rows if value not in STATUS_VALUES)
+        if source == "osc_input":
+            target = relay_routes(cfg).get(cfg.get("osc_input_hr_path"))
+            if target:
+                messages[target] = 0
     return list(messages.items())
+
+
+def parse_hr_measurement(data):
+    """Decode a Bluetooth Heart Rate Measurement into (bpm, latest beat interval in ms or None)."""
+    if len(data) < 2:
+        return None
+    flags = data[0]
+    offset = 3 if flags & 0x01 else 2  # uint16 or uint8 heart rate
+    if len(data) < offset:
+        return None
+    bpm = int.from_bytes(data[1:offset], "little")
+    if flags & 0x08:  # energy expended
+        offset += 2
+    rr_ms = None
+    if flags & 0x10:  # one or more RR intervals, in 1/1024 s, oldest first
+        for i in range(offset, len(data) - 1, 2):
+            raw = int.from_bytes(data[i:i + 2], "little")
+            if raw:
+                rr_ms = round(raw * 1000 / 1024)
+    return bpm, rr_ms
 
 
 def remap_relay_packet(packet, cfg, reset_pending=False):
@@ -290,7 +415,7 @@ def remap_relay_packet(packet, cfg, reset_pending=False):
     A pending disconnect reset also owns the explicit zero HR message.
     """
     routes = relay_routes(cfg)
-    bpm_target = enabled_outputs(cfg, "osc_input").get("bpm")
+    bpm_targets = generated_bpm_addresses(cfg)
     hr_path = cfg.get("osc_input_hr_path")
     messages = [timed.message for timed in OscPacket(packet.dgram).messages]
     result = []
@@ -303,7 +428,7 @@ def remap_relay_packet(packet, cfg, reset_pending=False):
             continue
         if path == hr_path:
             zero = message.params == [0]
-            if ((not zero and target == bpm_target)
+            if ((not zero and target in bpm_targets)
                     or (zero and reset_pending and cfg.get("zero_on_disconnect", True))):
                 unchanged = False
                 continue
@@ -398,22 +523,10 @@ def load_config() -> dict:
         cfg["osc_input_relay"] = bool(cfg.get("osc_input_relay", True))
         cfg["zero_on_disconnect"] = bool(cfg.get("zero_on_disconnect", True))
         profiles = cfg.get("osc_output_profiles")
-        normalized = {source: default_output_profile() for source in SOURCE_NAMES}
-        if isinstance(profiles, dict):
-            for source, profile in normalized.items():
-                saved = profiles.get(source, {})
-                if not isinstance(saved, dict):
-                    continue
-                for key in profile:
-                    row = saved.get(key, {})
-                    if isinstance(row, dict):
-                        name = row.get("name", profile[key]["name"])
-                        try:
-                            output_address(name)
-                        except ValueError:
-                            name = profile[key]["name"]
-                        profile[key] = {"name": name, "enabled": bool(row.get("enabled", key == "bpm"))}
-        cfg["osc_output_profiles"] = normalized
+        if not isinstance(profiles, dict):
+            profiles = {}
+        cfg["osc_output_profiles"] = {source: normalize_output_profile(profiles.get(source), source)
+                                      for source in SOURCE_NAMES}
         mappings = cfg.get("osc_relay_mappings")
         cfg["osc_relay_mappings"] = {}
         if isinstance(mappings, dict):
@@ -670,6 +783,7 @@ class BleWorker(QThread):
     choose_device_signal = Signal(object)  # list of (address, name, rssi); worker then ends
     discovery_rssi_signal = Signal(object)  # int or None; RSSI captured during discovery only
     battery_signal = Signal(int)  # percent; never emitted if the monitor doesn't report it
+    rr_signal = Signal(int)  # ms between the latest beats; never emitted if the monitor doesn't report it
 
     def __init__(self, device_address="", device_name="", reconnecting=False):
         super().__init__()
@@ -757,18 +871,13 @@ class BleWorker(QThread):
             logger.info("Connected. Starting HR notifications.")
 
             def handle_hr(_, data: bytearray):
-                # Bluetooth Heart Rate Measurement characteristic, per the GATT flags byte.
-                # Bit 0 = 0 -> uint8 HR; bit 0 = 1 -> uint16 little-endian HR.
-                if len(data) < 2:
+                reading = parse_hr_measurement(data)
+                if reading is None:
                     return
-                flags = data[0]
-                if flags & 0x01:
-                    if len(data) < 3:
-                        return
-                    hr_value = int.from_bytes(data[1:3], byteorder="little", signed=False)
-                else:
-                    hr_value = int(data[1])
-                self.heart_rate_signal.emit(hr_value)
+                bpm, rr_ms = reading
+                if rr_ms is not None:
+                    self.rr_signal.emit(rr_ms)
+                self.heart_rate_signal.emit(bpm)
 
             await client.start_notify(HR_CHAR_UUID, handle_hr)
             self.device_connected_signal.emit(device.address, name)
@@ -1228,15 +1337,186 @@ class DiscordPresenceWorker(QThread):
 # -----------------------
 # Settings dialog
 # -----------------------
+class NoScrollComboBox(QComboBox):
+    """Lets the page scroll instead of silently changing the value under the mouse."""
+    def wheelEvent(self, event):
+        event.ignore()
+
+
+class RowTable(QTableWidget):
+    """Table of editing widgets that grows with its rows; the settings page does the scrolling."""
+    def __init__(self, headers, stretch):
+        super().__init__(0, len(headers))
+        self.setHorizontalHeaderLabels(headers)
+        self.verticalHeader().hide()
+        self.setSelectionMode(QTableWidget.NoSelection)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        for column in range(len(headers)):
+            self.horizontalHeader().setSectionResizeMode(
+                column, QHeaderView.Stretch if column in stretch else QHeaderView.ResizeToContents)
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+    def append(self, widgets):
+        row = self.rowCount()
+        self.insertRow(row)
+        for column, widget in enumerate(widgets):
+            if widget is not None:
+                self.setCellWidget(row, column, widget)
+        self.setRowHeight(row, max(w.sizeHint().height() for w in widgets if w is not None) + 4)
+        self.fit()
+        return row
+
+    def remove_button(self):
+        button = QPushButton("✕")
+        button.setToolTip("Remove")
+        button.setFixedWidth(34)
+        button.clicked.connect(lambda: self._remove(button))
+        return button
+
+    def _remove(self, button):
+        for row in range(self.rowCount()):
+            if self.cellWidget(row, self.columnCount() - 1) is button:
+                self.removeRow(row)
+                self.fit()
+                return
+
+    def clear_rows(self):
+        self.setRowCount(0)
+        self.fit()
+
+    def fit(self):
+        self.setFixedHeight(self.horizontalHeader().sizeHint().height() + self.verticalHeader().length()
+                            + 2 * self.frameWidth() + 2)
+
+
+class OutputTable(RowTable):
+    """What LucyHR sends to VRChat: value, type and parameter name."""
+    def __init__(self):
+        super().__init__(["Value", "Type", "Name", ""], stretch=(2,))
+        self.source = "polar"
+
+    def load(self, profile, source):
+        self.clear_rows()
+        self.source = source
+        for row in profile:
+            self.add(row)
+
+    def add(self, row=None):
+        if row is None:
+            used = {r["value"] for r in self.rows()}
+            value = next((v for v in OUTPUT_VALUES if value_available(v, self.source) and v not in used), "bpm")
+            kind, name = next(iter(OUTPUT_VALUES[value][1].items()))
+            row = {"value": value, "type": kind, "name": name}
+        value_box, type_box, name_edit = NoScrollComboBox(), NoScrollComboBox(), QLineEdit()
+        for value, (label, _) in OUTPUT_VALUES.items():
+            if value_available(value, self.source):
+                value_box.addItem(label, value)
+        value_box.setToolTip("Connected is on while heart rate is coming in.\n"
+                             "Beats are only needed if your avatar asset asks for them: blip turns on briefly "
+                             "each beat (isHRBeat), flip changes once each beat (HeartBeatToggle).")
+        value_box.setCurrentIndex(value_box.findData(row["value"]))
+
+        def suggested():
+            return OUTPUT_VALUES[value_box.currentData()][1].get(type_box.currentData(), "")
+
+        def refresh_types():
+            type_box.blockSignals(True)
+            type_box.clear()
+            for kind in OUTPUT_VALUES[value_box.currentData()][1]:
+                type_box.addItem(OUTPUT_TYPES[kind], kind)
+            type_box.setEnabled(type_box.count() > 1)
+            type_box.blockSignals(False)
+            refresh_name()
+
+        def refresh_name():
+            # Follow the suggestion until the user types a name of their own.
+            if name_edit.text().strip() in ("", name_edit.placeholderText()):
+                name_edit.setText(suggested())
+            name_edit.setPlaceholderText(suggested())
+
+        refresh_types()
+        type_box.setCurrentIndex(max(0, type_box.findData(row["type"])))
+        name_edit.setPlaceholderText(suggested())
+        name_edit.setText(short_address(row["name"].strip()))
+        value_box.currentIndexChanged.connect(refresh_types)
+        type_box.currentIndexChanged.connect(refresh_name)
+        self.append([value_box, type_box, name_edit, self.remove_button()])
+
+    def rows(self):
+        return [{"value": self.cellWidget(row, 0).currentData(), "type": self.cellWidget(row, 1).currentData(),
+                 "name": self.cellWidget(row, 2).text().strip()} for row in range(self.rowCount())]
+
+
+class RelayTable(RowTable):
+    """What the OSC router accepts, and what each address is forwarded as."""
+    ROLES = {"hr": "Heart rate", "connected": "Connected", "extra": "Extra"}
+    EXPECTED = {"hr": "Int / Float", "connected": "Bool", "extra": "Any"}
+
+    def __init__(self, seen_types):
+        super().__init__(["Role", "Incoming name", "Type", "Forward", "Forward as", ""], stretch=(1, 4))
+        self.seen_types = seen_types
+        self.roles = []
+        self.override = self.relay = True
+
+    def _remove(self, button):
+        for row in range(self.rowCount()):
+            if self.cellWidget(row, 5) is button:
+                del self.roles[row]
+                break
+        super()._remove(button)
+
+    def add(self, role, path="", mapping=None):
+        mapping = mapping or {"name": path, "enabled": True}
+        role_label, type_label = QLabel(f" {self.ROLES[role]} "), QLabel()
+        incoming = QLineEdit(short_address(path))
+        if role == "connected":
+            incoming.setPlaceholderText("Optional")
+        forward = QCheckBox()
+        forward.setChecked(mapping["enabled"])
+        outgoing = QLineEdit()
+        if expand_address(mapping["name"]) != path:
+            outgoing.setText(short_address(mapping["name"]))
+
+        def refresh():
+            address = expand_address(incoming.text())
+            type_label.setText(f" {self.seen_types.get(address, self.EXPECTED[role])} ")
+            outgoing.setPlaceholderText(incoming.text().strip())
+
+        incoming.textChanged.connect(refresh)
+        refresh()
+        type_label.setToolTip("OSC messages carry their own type, so this is detected, not chosen.")
+        forward.toggled.connect(outgoing.setEnabled)
+        outgoing.setEnabled(forward.isChecked())
+        self.roles.append(role)
+        self.append([role_label, incoming, type_label, forward, outgoing,
+                     self.remove_button() if role == "extra" else None])
+
+    def set_mode(self, relay, override):
+        self.relay, self.override = relay, override
+        self.setColumnHidden(3, not relay)
+        self.setColumnHidden(4, not (relay and override))
+
+    def rows(self):
+        """Return [(role, incoming address, {"name", "enabled"})]; a blank new name keeps the original."""
+        result = []
+        for row, role in enumerate(self.roles):
+            path = expand_address(self.cellWidget(row, 1).text())
+            name = expand_address(self.cellWidget(row, 4).text()) if self.override else ""
+            result.append((role, path, {"name": name or path, "enabled": self.cellWidget(row, 3).isChecked()}))
+        return result
+
+
 class SettingsDialog(QDialog):
-    def __init__(self, parent, cfg: dict):
+    def __init__(self, parent, cfg: dict, seen_types=None):
         super().__init__(parent)
         self.setWindowTitle("LucyHR Settings")
         self.resize(740, 680)
         self.cfg = copy.deepcopy(cfg)
         self.ble_device_forgotten = False
         self._profiles = copy.deepcopy(cfg.get("osc_output_profiles", DEFAULT_CONFIG["osc_output_profiles"]))
-        self._mapping_rows = copy.deepcopy(cfg.get("osc_relay_mappings", {}))
         self._profile_source = self.cfg.get("source", "polar")
 
         form = QFormLayout()
@@ -1274,58 +1554,69 @@ class SettingsDialog(QDialog):
         self.osc_input_sender = QLineEdit(self.cfg.get("osc_input_sender", ""))
         self.osc_input_sender.setPlaceholderText("Optional: phone IP (e.g. 192.168.1.20)")
         self.osc_input_sender.setToolTip("Restrict input to this IPv4 address; blank accepts the first valid sender until timeout.")
-        self.osc_input_hr_path = QLineEdit(self.cfg.get("osc_input_hr_path", OSC_INPUT_HR_PATH))
-        self.osc_input_connected_path = QLineEdit(self.cfg.get("osc_input_connected_path", OSC_INPUT_CONNECTED_PATH))
-        self.osc_input_connected_path.setPlaceholderText("Optional connection-status address")
-        self.osc_input_extra_paths = QLineEdit(", ".join(self.cfg.get("osc_input_extra_paths", OSC_INPUT_EXTRA_PATHS)))
-        self.osc_input_extra_paths.setToolTip("Comma-separated exact addresses to relay in addition to HR and connection status.")
         self.osc_input_relay = QCheckBox("Forward incoming OSC parameters")
         self.osc_input_relay.setChecked(self.cfg.get("osc_input_relay", True))
-        self.osc_input_hint = QLabel("Point the phone at this computer's LAN IP and the listen port. "
-                                     "Use a different port for VRChat output (normally 9000). "
+        self.osc_input_hint = QLabel("Point the phone at this computer's LAN IP and the listen port.\n"
+                                     "Use a different port for VRChat output (normally 9000).\n"
                                      "Allow inbound UDP on trusted networks only.")
-        self.osc_input_hint.setWordWrap(True)
-        self.osc_input_hint.setMaximumWidth(430)
 
-        self.output_group = QGroupBox("Generated VRChat output — current data source")
-        output_layout = QGridLayout(self.output_group)
-        self.output_edits = {}
-        for index, (key, (label, name)) in enumerate(OUTPUT_FIELDS.items()):
-            check = QCheckBox(label)
-            edit = QLineEdit()
-            edit.setPlaceholderText(name)
-            check.toggled.connect(edit.setEnabled)
-            output_layout.addWidget(check, index, 0)
-            output_layout.addWidget(edit, index, 1)
-            self.output_edits[key] = (check, edit)
-        reset_output = QPushButton("Reset this source to defaults")
-        reset_output.clicked.connect(self._reset_output_profile)
-        output_layout.addWidget(reset_output, len(OUTPUT_FIELDS), 0, 1, 2)
-        self._load_output_profile()
-        output_hint = QLabel("Names are relative to /avatar/parameters/. Each source remembers its own output settings.")
-        output_hint.setWordWrap(True)
-        output_layout.addWidget(output_hint, len(OUTPUT_FIELDS) + 1, 0, 1, 2)
+        self.pulsoid_receiving = QLabel("heart_rate (Int)")
+        self.pulsoid_receiving.setToolTip("Pulsoid's format is fixed: heart rate is the only reading it sends.")
+
+        # OSC router: what comes in, and what it is forwarded as.
+        mappings = self.cfg.get("osc_relay_mappings", {})
+        self.relay_group = QGroupBox("Receiving")
+        relay_layout = QVBoxLayout(self.relay_group)
+        self.relay_table = RelayTable(seen_types or {})
+        hr_path = self.cfg.get("osc_input_hr_path", OSC_INPUT_HR_PATH)
+        connected_path = self.cfg.get("osc_input_connected_path", OSC_INPUT_CONNECTED_PATH)
+        self.relay_table.add("hr", hr_path, mappings.get(hr_path))
+        self.relay_table.add("connected", connected_path, mappings.get(connected_path))
+        for path in self.cfg.get("osc_input_extra_paths", OSC_INPUT_EXTRA_PATHS):
+            self.relay_table.add("extra", path, mappings.get(path))
+        self.relay_override = QCheckBox("Override names")
+        self.relay_override.setToolTip("Forward parameters to VRChat under different names.")
+        self.relay_override.setChecked(any(path != expand_address(mapping["name"]) for path, mapping in
+                                           ((p, mappings[p]) for p in relay_inputs(self.cfg) if p in mappings)))
+        add_address = QPushButton("+ Add address")
+        add_address.clicked.connect(lambda: self.relay_table.add("extra"))
+        relay_options = QHBoxLayout()
+        relay_options.addWidget(self.osc_input_relay)
+        relay_options.addWidget(self.relay_override)
+        relay_options.addStretch(1)
+        relay_options.addWidget(add_address)
+        relay_layout.addWidget(self.relay_table)
+        relay_layout.addLayout(relay_options)
+        self.osc_input_relay.toggled.connect(self._update_relay_columns)
+        self.relay_override.toggled.connect(self._update_relay_columns)
+        self._update_relay_columns()
+
+        # Everything LucyHR generates itself, for any source.
+        self.output_group = QGroupBox()
+        output_layout = QVBoxLayout(self.output_group)
+        self.output_table = OutputTable()
+        self.output_table.load(self._profiles[self._profile_source], self._profile_source)
+        add_output = QPushButton("+ Add parameter")
+        add_output.clicked.connect(lambda: self.output_table.add())
+        self.output_preset = NoScrollComboBox()
+        self.output_preset.addItem("Load a preset…")
+        for key, (label, _) in OUTPUT_PRESETS.items():
+            self.output_preset.addItem(label, key)
+        self.output_preset.setToolTip("Replaces the list above with the names an avatar asset expects.")
+        self.output_preset.activated.connect(self._load_preset)
+        output_options = QHBoxLayout()
+        output_options.addWidget(add_output)
+        output_options.addStretch(1)
+        output_options.addWidget(self.output_preset)
+        output_hint = QLabel("Names are relative to /avatar/parameters/. Each data source remembers its own list.")
+        output_layout.addWidget(self.output_table)
+        output_layout.addLayout(output_options)
+        output_layout.addWidget(output_hint)
+        for group in (self.relay_group, self.output_group):
+            group.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         self.zero_on_disconnect = QCheckBox("Send zero on disconnect or application exit")
         self.zero_on_disconnect.setChecked(cfg.get("zero_on_disconnect", True))
-        self.zero_on_disconnect.setToolTip("Reset enabled BPM/digit outputs and the mapped relay HR when a live stream ends. Explicit incoming OSC values still pass through.")
-        self.relay_group = QGroupBox("Forwarded OSC parameters")
-        relay_layout = QVBoxLayout(self.relay_group)
-        self.relay_table = QTableWidget(0, 3)
-        self.relay_table.setHorizontalHeaderLabels(["Forward", "Incoming address", "Outgoing address / name"])
-        self.relay_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        self.relay_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-        self.relay_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
-        self.relay_table.verticalHeader().hide()
-        self.relay_table.setMinimumHeight(160)
-        relay_layout.addWidget(self.relay_table)
-        reset_relay = QPushButton("Reset relay mappings")
-        reset_relay.clicked.connect(self._reset_relay_mappings)
-        relay_layout.addWidget(reset_relay)
-        for widget in (self.osc_input_hr_path, self.osc_input_connected_path, self.osc_input_extra_paths):
-            widget.editingFinished.connect(self._refresh_relay_table)
-        self.osc_input_relay.toggled.connect(self.relay_group.setEnabled)
-        self.relay_group.setEnabled(self.osc_input_relay.isChecked())
-        self._refresh_relay_table()
+        self.zero_on_disconnect.setToolTip("Reset numbers to zero when a live stream ends. Connected and beats always turn off.")
 
         self.theme_combo = QComboBox()
         self.theme_combo.addItem("Dark", "dark")
@@ -1365,15 +1656,12 @@ class SettingsDialog(QDialog):
         form.addRow("Data source", self.source_combo)
         form.addRow("Saved monitor", self.forget_device)
         form.addRow("Pulsoid token", self.pulsoid_token)
+        form.addRow("Receiving", self.pulsoid_receiving)
         form.addRow("OSC output host", self.osc_host)
         form.addRow("OSC output port(s)", self.osc_ports)
         form.addRow("OSC listen address", self.osc_input_host)
         form.addRow("OSC listen port", self.osc_input_port)
         form.addRow("Allowed sender IP", self.osc_input_sender)
-        form.addRow("Incoming HR address", self.osc_input_hr_path)
-        form.addRow("Incoming connected address", self.osc_input_connected_path)
-        form.addRow("Extra relay addresses", self.osc_input_extra_paths)
-        form.addRow("Relay", self.osc_input_relay)
         form.addRow(self.osc_input_hint)
         form.addRow(self.relay_group)
         form.addRow(self.output_group)
@@ -1416,61 +1704,39 @@ class SettingsDialog(QDialog):
         self._refresh_ble_device()
 
     def _store_output_profile(self):
-        self._profiles[self._profile_source] = {
-            key: {"name": edit.text().strip(), "enabled": check.isChecked()}
-            for key, (check, edit) in self.output_edits.items()}
+        self._profiles[self._profile_source] = self.output_table.rows()
 
-    def _load_output_profile(self):
-        profile = self._profiles[self._profile_source]
-        for key, (check, edit) in self.output_edits.items():
-            check.setChecked(profile[key]["enabled"])
-            edit.setText(profile[key]["name"])
-            edit.setEnabled(check.isChecked())
+    def _forwarded_addresses(self):
+        if not self.osc_input_relay.isChecked():
+            return set()
+        return {mapping["name"] for _, path, mapping in self.relay_table.rows() if path and mapping["enabled"]}
 
-    def _reset_output_profile(self):
-        self._profiles[self._profile_source] = default_output_profile()
-        self._load_output_profile()
+    def _load_preset(self, index):
+        preset = self.output_preset.itemData(index)
+        self.output_preset.setCurrentIndex(0)
+        if preset is None:
+            return
+        source = self._profile_source
+        taken = self._forwarded_addresses() if source == "osc_input" else ()
+        self.output_table.load(preset_profile(preset, source, taken), source)
 
-    def _store_relay_table(self):
-        for row in range(self.relay_table.rowCount()):
-            path = self.relay_table.item(row, 1).text()
-            self._mapping_rows[path] = {
-                "enabled": self.relay_table.item(row, 0).checkState() == Qt.Checked,
-                "name": self.relay_table.item(row, 2).text().strip()}
-
-    def _refresh_relay_table(self):
-        self._store_relay_table()
-        paths = list(dict.fromkeys(p for p in [self.osc_input_hr_path.text().strip(),
-            self.osc_input_connected_path.text().strip(),
-            *(p.strip() for p in self.osc_input_extra_paths.text().split(","))] if p))
-        self.relay_table.setRowCount(len(paths))
-        for row, path in enumerate(paths):
-            mapping = self._mapping_rows.get(path, {"name": path, "enabled": True})
-            check = QTableWidgetItem()
-            check.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable | Qt.ItemIsSelectable)
-            check.setCheckState(Qt.Checked if mapping["enabled"] else Qt.Unchecked)
-            incoming = QTableWidgetItem(path)
-            incoming.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-            self.relay_table.setItem(row, 0, check)
-            self.relay_table.setItem(row, 1, incoming)
-            self.relay_table.setItem(row, 2, QTableWidgetItem(mapping["name"]))
-
-    def _reset_relay_mappings(self):
-        self.relay_table.setRowCount(0)
-        self._mapping_rows = {}
-        self._refresh_relay_table()
+    def _update_relay_columns(self):
+        relay = self.osc_input_relay.isChecked()
+        self.relay_override.setEnabled(relay)
+        self.relay_table.set_mode(relay, self.relay_override.isChecked())
 
     def _update_enabled(self):
         src = self.source_combo.currentData()
         if src != self._profile_source:
             self._store_output_profile()
             self._profile_source = src
-            self._load_output_profile()
-        self.pulsoid_token.setEnabled(src == "pulsoid")
+            self.output_table.load(self._profiles[src], src)
+        self.output_group.setTitle("Also send to VRChat" if src == "osc_input" else "Send to VRChat")
+        for widget in (self.pulsoid_token, self.pulsoid_receiving):
+            self._form.setRowVisible(widget, src == "pulsoid")
         self._form.setRowVisible(self.forget_device, src == "polar")
         for widget in (self.osc_input_host, self.osc_input_port, self.osc_input_sender,
-                       self.osc_input_hr_path, self.osc_input_connected_path,
-                       self.osc_input_extra_paths, self.osc_input_relay, self.osc_input_hint, self.relay_group):
+                       self.osc_input_hint, self.relay_group):
             self._form.setRowVisible(widget, src == "osc_input")
         self.discord_application_id.setEnabled(self.discord_rpc_enabled.isChecked())
         self.reset_discord_id.setEnabled(self.discord_rpc_enabled.isChecked())
@@ -1489,11 +1755,10 @@ class SettingsDialog(QDialog):
 
     def get_config(self) -> dict:
         self._store_output_profile()
-        self._refresh_relay_table()
-        self._store_relay_table()
+        incoming = self.relay_table.rows()
         cfg = copy.deepcopy(self.cfg)
         cfg["osc_output_profiles"] = copy.deepcopy(self._profiles)
-        cfg["osc_relay_mappings"] = copy.deepcopy(self._mapping_rows)
+        cfg["osc_relay_mappings"] = {path: mapping for _, path, mapping in incoming if path}
         cfg["zero_on_disconnect"] = self.zero_on_disconnect.isChecked()
         cfg["source"] = self.source_combo.currentData()
         cfg["pulsoid_token"] = self.pulsoid_token.text().strip()
@@ -1503,10 +1768,10 @@ class SettingsDialog(QDialog):
         cfg["osc_input_host"] = self.osc_input_host.text().strip() or "0.0.0.0"
         cfg["osc_input_port"] = self.osc_input_port.value()
         cfg["osc_input_sender"] = self.osc_input_sender.text().strip()
-        cfg["osc_input_hr_path"] = self.osc_input_hr_path.text().strip()
-        cfg["osc_input_connected_path"] = self.osc_input_connected_path.text().strip()
+        cfg["osc_input_hr_path"] = incoming[0][1]
+        cfg["osc_input_connected_path"] = incoming[1][1]
         cfg["osc_input_extra_paths"] = list(dict.fromkeys(
-            path.strip() for path in self.osc_input_extra_paths.text().split(",") if path.strip()))
+            path for role, path, _ in incoming if role == "extra" and path))
         cfg["osc_input_relay"] = self.osc_input_relay.isChecked()
 
         cfg["theme"] = self.theme_combo.currentData()
@@ -1555,6 +1820,14 @@ class MainWindow(QMainWindow):
         self._cull_csv_logs()
         self._output_dirty = False
         self._last_relay_connected = None
+        self.osc_seen_types = {}  # incoming address -> type name, shown in settings
+        self._beat_pulse = False
+        self._beat_toggle = False
+        self._last_rr = None  # (ms, monotonic time)
+        self.beat_timer = QTimer()
+        self.beat_timer.setSingleShot(True)
+        self.beat_timer.setTimerType(Qt.PreciseTimer)
+        self.beat_timer.timeout.connect(self._beat)
         self.reconnect_timeout = 30
         self.reconnecting = False
         self._reconnect_scheduled = False
@@ -1954,7 +2227,7 @@ class MainWindow(QMainWindow):
         return any(self.cfg.get(key) != new_cfg.get(key) for key in keys)
 
     def open_settings(self):
-        dlg = SettingsDialog(self, self.cfg)
+        dlg = SettingsDialog(self, self.cfg, self.osc_seen_types)
         if dlg.exec() != QDialog.Accepted:
             return
         new_cfg = dlg.get_config()
@@ -1981,7 +2254,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "Source", "Previous source is still stopping. Please try again.")
                 return
 
-        routing_changed = (enabled_outputs(self.cfg, self.current_source) != enabled_outputs(new_cfg, new_cfg["source"])
+        routing_changed = (output_rows(self.cfg, self.current_source) != output_rows(new_cfg, new_cfg["source"])
                            or any(self.cfg.get(k) != new_cfg.get(k) for k in ("osc_host", "osc_ports")))
         if routing_changed and not source_changed:
             self._reset_osc_output()
@@ -2143,7 +2416,8 @@ class MainWindow(QMainWindow):
     def _reset_osc_output(self):
         # Only reset a stream that actually emitted BPM; do not zero another app's
         # avatar when LucyHR was merely opened in Settings. Repeated loss is idempotent.
-        if self._output_dirty and self.cfg.get("zero_on_disconnect", True):
+        self._stop_beats()
+        if self._output_dirty:
             self._send_osc_messages(reset_messages(self.cfg, self.current_source))
         self._output_dirty = False
 
@@ -2240,6 +2514,7 @@ class MainWindow(QMainWindow):
             self.worker.choose_device_signal.connect(self.on_choose_ble_device)
             self.worker.discovery_rssi_signal.connect(self.on_discovery_rssi)
             self.worker.battery_signal.connect(self.on_battery_update)
+            self.worker.rr_signal.connect(self.on_rr_update)
         elif src == "pulsoid":
             self.worker = PulsoidWorker(token=self.cfg.get("pulsoid_token", ""))
         elif src == "osc_input":
@@ -2400,11 +2675,53 @@ class MainWindow(QMainWindow):
 
     def send_heart_rate_osc(self, heart_rate: int):
         self._output_dirty = True
-        self._send_osc_messages(bpm_messages(self.cfg, self.current_source, heart_rate))
+        self._send_osc_messages(bpm_messages(self.cfg, self.current_source, heart_rate, self.battery_level))
+        self._start_beats()
+
+    @Slot(int)
+    def on_rr_update(self, rr_ms):
+        if self._is_current_worker_signal():
+            self._last_rr = (rr_ms, time.monotonic())
+
+    def _start_beats(self):
+        if not self.beat_timer.isActive() and beat_messages(self.cfg, self.current_source, False, False):
+            self.beat_timer.start(0)
+
+    def _stop_beats(self):
+        self.beat_timer.stop()
+        self._beat_pulse = self._beat_toggle = False
+        self._last_rr = None
+
+    def _beat_interval_ms(self):
+        """Real beat timing if the monitor reports it, otherwise an estimate from BPM."""
+        if self._last_rr and time.monotonic() - self._last_rr[1] <= RR_MAX_AGE_SECONDS:
+            interval = self._last_rr[0]
+        else:
+            interval = round(60000 / self.last_hr_value)
+        return min(max(interval, BEAT_MIN_INTERVAL_MS), BEAT_MAX_INTERVAL_MS)
+
+    @Slot()
+    def _beat(self):
+        """Alternate between the start of a beat and the end of its short pulse."""
+        if not self.last_hr_value:
+            return
+        self._beat_pulse = not self._beat_pulse
+        if self._beat_pulse:
+            self._beat_toggle = not self._beat_toggle
+            delay = BEAT_PULSE_MS
+        else:
+            delay = self._beat_interval_ms() - BEAT_PULSE_MS
+        self.beat_timer.start(delay)
+        self._send_osc_messages(beat_messages(self.cfg, self.current_source, self._beat_pulse, self._beat_toggle))
 
     @Slot(object)
     def on_osc_relay(self, packet):
-        if not self._is_current_worker_signal() or not self.cfg.get("osc_input_relay", True):
+        if not self._is_current_worker_signal():
+            return
+        for timed in OscPacket(packet.dgram).messages:
+            if timed.message.params:
+                self.osc_seen_types[timed.message.address] = OSC_TYPE_LABELS.get(type(timed.message.params[0]), "Other")
+        if not self.cfg.get("osc_input_relay", True):
             return
         try:
             packets = remap_relay_packet(packet, self.cfg, self._output_dirty)
